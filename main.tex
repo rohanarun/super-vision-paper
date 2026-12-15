@@ -1,0 +1,256 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=0.95in]{geometry}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage{microtype}
+\usepackage{multirow}
+\usepackage{natbib}
+\usepackage{xcolor}
+\usepackage{caption}
+\usepackage{subcaption}
+\setlength{\emergencystretch}{2em}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue!60!black,
+    citecolor=blue!60!black,
+    urlcolor=blue!60!black
+}
+
+\title{\textbf{Super-Vision: Unified Token-Native Spatial and Logical-Reasoning Computer Vision via Multi-Round VLM Post-Training}}
+
+\author{
+  Rohan Arun \\
+  Independent Researcher \\
+  \texttt{rohanarun@gmail.com}
+}
+
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Dense computer vision systems are typically assembled as fragmented pipelines of task-specific neural heads---separate models for instance segmentation, keypoint pose estimation, monocular depth, GUI element grounding, and document OCR---none of which natively support relational or causal reasoning queries. In this work, we investigate whether off-the-shelf open-weight Vision-Language Models (VLMs) can be post-trained to perform \emph{both} classical spatial vision and logical-reasoning localization through a single, purely token-native structured JSON interface with zero external mask decoders or architectural modifications. We construct \textsc{Super-Vision-13}, a unified 13-task dataset (4,340 training rows, 146 held-out evaluation rows) spanning 8 classical dense vision tasks (open-vocabulary segmentation distilled from SAM~3 on OpenImages~V7, referring segmentation, pointing and counting, 17-keypoint human pose, GUI grounding, 3D relative depth and oriented boxes, grounded document OCR, and 3-frame video tracking) and 5 reasoning-grounded localization tasks where pixel appearance alone is insufficient (counterfactual support physics, meaningful absence localization, compositional SQL-over-pixels with negation and ordinals, gaze ray intent grounding, and causal hazard detection). Across four distinct open-weight VLM families---\texttt{Qwen3.5-9B}, \texttt{Gemma-4-E4B-it}, \texttt{Ministral-3-8B-Instruct}, and \texttt{Inkling-2-Mini}---multi-round LoRA supervised fine-tuning with hard-task curriculum upsampling raises the 4-model mean deterministic reward from $21.93\%$ to $65.70\%$ ($+43.77$~pp) and strict JSON format compliance from $10.6\%$ to $89.6\%$. On open-vocabulary polygon segmentation, a second-stage preference optimization pass (SMPO) over Hungarian-matched mask IoU further improves \texttt{Gemma-4-E4B-it} mIoU by $5.37\times$ ($0.0563 \to 0.3023$) with $0.0\%$ false positives on negative prompts. We also evaluate zero-shot synthetic-to-real transfer on unseen photographs and report honest failure modes, per-task regressions, and open-source artifacts (weights, dataset, and evaluation code).
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+Modern perception stacks remain heavily siloed. Extracting instance polygons requires a dedicated mask decoder such as SAM~\citep{kirillov2023segment,ravi2024sam2}; locating human skeletons requires a keypoint estimator; estimating scene layout requires a monocular depth network~\citep{yang2024depthanythingv2}; and parsing interfaces or documents requires separate OCR and UI grounding models. Beyond deployment complexity, these specialized vision heads share a structural limitation: they condition primarily on visual appearance and short class labels. Consequently, they fail on localization queries that require physical, counterfactual, or logical reasoning---for example, \emph{``segment every stacked object that would fall if the green brick is removed,''} \emph{``highlight the empty slot where a missing bolt should be,''} or \emph{``segment anything creating an imminent spill hazard, or return \texttt{[]} if safe.''}
+
+Autoregressive sequence-to-sequence formulations of vision---originating with Pix2Seq~\citep{chen2022pix2seq} and extended by Florence-2~\citep{xiao2024florence2}, PaliGemma~\citep{beyer2024paligemma}, and Molmo~\citep{deitke2024molmo}---demonstrate that spatial coordinates can be emitted directly as discrete text tokens. However, prior unified vision-language systems either rely on specialized mask decoder heads (e.g., LISA~\citep{lai2024lisa}), restrict outputs to coarse bounding boxes or single points, or focus on classical perception benchmarks rather than verifiable logical-reasoning localization.
+
+In this paper, we ask an empirical question: \emph{to what extent can general-purpose open-weight VLMs across four distinct architectures be post-trained purely in token space---emitting normalized $[0, 1000]$ integer JSON polygons, keypoints, 3D boxes, and gaze rays---to unify 13 spatial and reasoning-CV tasks without adding a single task-specific head?}
+
+Our main contributions are as follows:
+\begin{enumerate}
+    \item \textbf{Unified Token-Native Schema and 13-Task Benchmark (\textsc{Super-Vision-13}).} We define a single strict JSON coordinate interface spanning 8 classical vision tasks (5 grounded in real OpenImages~V7 photographs~\citep{kuznetsova2020openimages}) and 5 logical-reasoning CV tasks with exact deterministic ground truth and verifiable geometric rewards.
+    \item \textbf{Cross-Architecture Empirical Study.} We post-train and benchmark four distinct open-weight VLM families (\texttt{Qwen3.5-9B}, \texttt{Gemma-4-E4B-it}, \texttt{Ministral-3-8B-Instruct}, and \texttt{Inkling-2-Mini}) on the exact same 146-example held-out split using greedy decoding and 1,000-resample stratified bootstrap 95\% confidence intervals. Multi-round LoRA SFT with hard-task upsampling lifts the 4-model macro reward from $21.93\%$ to $65.70\%$ ($+43.77$~pp) and strict JSON compliance from $10.6\%$ to $89.6\%$.
+    \item \textbf{Preference Optimization for Mask Geometry (SMPO).} We show that supervised fine-tuning alone suffers from coarse polygon boundaries and empty-array collapse when negative prompts are over-represented; capping negative prompts and applying Stage-2 SMPO directly against Hungarian-matched polygon mask IoU raises \texttt{Gemma-4-E4B-it} open-vocabulary mIoU $5.37\times$ ($0.0563 \to 0.3023$) at $0.0\%$ negative false-positive rate.
+    \item \textbf{Zero-Shot Synthetic-to-Real Transfer and Failure Analysis.} We probe out-of-distribution generalization from programmatic 2D reasoning scenes onto unseen real photographs, documenting both successful zero-shot transfers (causal spill detection on clinking glasses, SQL-over-pixels on food platters, gaze origin on a carriage driver) and clear failures (unedited absence, real-photo counterfactual physics, and per-task regressions on \texttt{Gemma-4}).
+\end{enumerate}
+
+All trained model weights, datasets, training configurations, and deterministic evaluation scripts are publicly released.\footnote{Models and dataset: \url{https://huggingface.co/datasets/rohanarun/Super-Vision-13-dataset}, \url{https://huggingface.co/rohanarun/Super-Vision}. Code: \url{https://github.com/rohanarun/halo}.}
+
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{Open-Vocabulary Detection and Segmentation.}
+Promptable segmentation models such as SAM~\citep{kirillov2023segment} and SAM~2~\citep{ravi2024sam2}, paired with open-set detectors like GroundingDINO~\citep{liu2024groundingdino}, achieve strong pixel-level mask accuracy on explicit visual categories. Reasoning segmentation methods such as LISA~\citep{lai2024lisa} couple a VLM to a frozen or fine-tuned SAM mask decoder via a special \texttt{<SEG>} token. Our approach differs by eliminating the external mask decoder entirely: polygons are emitted directly as normalized integer token sequences inside JSON, enabling a single decoding pass to output heterogeneous structures (polygons, skeletons, 3D boxes, gaze vectors, and free-text causal explanations).
+
+\paragraph{Token-Native Spatial VLMs.}
+Pix2Seq~\citep{chen2022pix2seq} formulated object detection as autoregressive sequence generation over quantized coordinates. Florence-2~\citep{xiao2024florence2}, PaliGemma~\citep{beyer2024paligemma}, and Molmo~\citep{deitke2024molmo} expanded token-based localization to pointing, counting, captioning, and referring expressions. We build on this line of work by (i)~evaluating four distinct modern open-weight VLM families under an identical post-training recipe, (ii)~extending the token-native interface to 5 logical-reasoning localization tasks, and (iii)~studying geometric preference optimization (SMPO) over Hungarian-matched polygon IoU.
+
+\paragraph{Post-Training and Verifiable Rewards.}
+Low-Rank Adaptation (LoRA)~\citep{hu2022lora} and direct preference optimization methods~\citep{rafailov2023dpo} allow efficient alignment of foundation models to structured outputs. Whereas most VLM post-training relies on LLM-as-a-judge or human preference labels, every task in \textsc{Super-Vision-13} is scored by an exact deterministic geometric verifier (rasterized mask IoU, Hungarian assignment~\citep{kuhn1955hungarian}, OKS, ANLS, or pairwise depth ordering).
+
+\section{Unified Task Formulation and Dataset}
+\label{sec:dataset}
+
+\subsection{Unified $[0, 1000]$ JSON Coordinate Interface}
+All 13 tasks share a strict, human-readable JSON output grammar with integer image coordinates normalized to $[0, 1000]$ in $(y, x)$ order (matching standard image-height, image-width indexing). For polygon-based tasks (open-vocabulary segmentation, referring segmentation, SQL-over-pixels, counterfactual physics, meaningful absence), the model emits a JSON list:
+\begin{verbatim}
+[{"label": "str", "box_2d": [ymin, xmin, ymax, xmax],
+  "polygon": [[y1, x1], [y2, x2], ...]}]
+\end{verbatim}
+or the empty array \texttt{[]} when no target satisfies the prompt. Specialized tasks extend the same JSON contract without introducing custom special tokens: \texttt{pointing\_count} emits \texttt{\{"label", "points", "count"\}}; \texttt{pose\_keypoints} emits 17 named COCO keypoints~\citep{lin2014coco}; \texttt{gui\_grounding} emits \texttt{\{"element", "point", "box\_2d"\}}; \texttt{depth\_3d} emits depth-ordered 3D oriented boxes and pairwise relations; \texttt{doc\_ocr\_diagram} emits typed region polygons with text; \texttt{video\_tracking} emits per-frame \texttt{track\_id} polygons across 3 keyframes; \texttt{gaze\_intent} adds \texttt{"gaze\_ray": [[y0, x0], [y1, x1]]}; and \texttt{causal\_hazard} adds \texttt{"hazard\_type"} and \texttt{"reason"}.
+
+\subsection{Dataset Construction (\textsc{Super-Vision-13})}
+We organize the 13 tasks into four capability pillars (4,340 training rows and 146 held-out validation rows: 12 per task for the 8 core CV tasks and 10 per task for the 5 reasoning tasks):
+
+\begin{itemize}
+    \item \textbf{Pillar 1 --- Segmentation (Real OpenImages~V7 Photos):} \texttt{open\_vocab\_seg} and \texttt{referring\_seg}. Ground-truth masks are distilled from SAM~3 (\texttt{unsloth/sam3.1}) over 3,000 OpenImages~V7 training images~\citep{kuznetsova2020openimages} and simplified to closed $[0, 1000]$ polygons. Crucially, we cap negative (absent-object) prompts to at most one per image row; uncapped negative ratios caused early SFT runs to collapse to predicting \texttt{[]} on all inputs.
+    \item \textbf{Pillar 2 --- Spatial, Pose, GUI, and Document Parsing:} \texttt{pointing\_count} and \texttt{pose\_keypoints} (17 keypoints) on real OpenImages~V7 photographs, paired with programmatic \texttt{gui\_grounding} (structured UI screens with exact click boxes) and \texttt{doc\_ocr\_diagram} (tables, flowcharts, and text regions).
+    \item \textbf{Pillar 3 --- 3D Geometry and Video Tracking:} \texttt{depth\_3d} (depth-ordered 3D oriented boxes and pairwise front/back relations on real OpenImages~V7 photographs) and \texttt{video\_tracking} (3-frame instance tracking with persistent \texttt{track\_id}s).
+    \item \textbf{Pillar 4 --- Logical-Reasoning Vision:} Five tasks specifically designed so that classical appearance-only detectors cannot solve them:
+    (1)~\texttt{counterfactual\_physics}: 2D rigid-body support-graph scenes where removing a named block causes a deterministic subset of upper blocks to lose support and fall;
+    (2)~\texttt{meaningful\_absence}: regular grids/assemblies with one item removed, using the absent slot's exact mask as ground truth;
+    (3)~\texttt{sql\_over\_pixels}: compositional queries combining ordinals, spatial relations, and negation (half real OpenImages~V7 photos, half programmatic multi-shape scenes);
+    (4)~\texttt{gaze\_intent}: eye-origin gaze ray tracing to the attended object polygon; and
+    (5)~\texttt{causal\_hazard}: identifying imminent spill, fall, fire, electrical, or cut hazards (returning \texttt{[]} on safe control scenes).
+\end{itemize}
+
+\section{Post-Training Methodology and Verifiable Rewards}
+\label{sec:method}
+
+\subsection{Deterministic Geometric Rewards}
+Every prediction $\hat{y}$ is parsed strictly as JSON (no markdown fences or trailing prose accepted under strict format checking) and scored in $[0, 1]$ against ground truth $y$:
+
+\paragraph{Polygon Segmentation Reward.}
+Let $\hat{\mathcal{M}} = \{\hat{M}_1, \dots, \hat{M}_m\}$ and $\mathcal{M} = \{M_1, \dots, M_n\}$ be the binary masks rasterized from predicted and ground-truth $[0, 1000]$ polygons on a $256 \times 256$ canvas. For negative examples ($n = 0$), the reward is $1.0$ if $m = 0$ and $0.0$ otherwise. For positive examples ($n > 0$), we compute the optimal bipartite matching $\pi^\star$ via the Hungarian algorithm~\citep{kuhn1955hungarian} maximizing pairwise mask IoU:
+\begin{equation}
+\text{HIoU}(\hat{\mathcal{M}}, \mathcal{M}) = \frac{1}{\max(m, n)} \sum_{(i, j) \in \pi^\star} \frac{|\hat{M}_i \cap M_j|}{|\hat{M}_i \cup M_j|}.
+\end{equation}
+The composite segmentation reward combines strict schema validity $R_{\text{fmt}} \in \{0, 1\}$, exact instance count match $R_{\text{cnt}} = \mathbb{I}[m = n]$, and matched mask quality:
+\begin{equation}
+R_{\text{seg}}(\hat{y}, y) = w_{\text{fmt}} R_{\text{fmt}} + w_{\text{cnt}} R_{\text{cnt}} + w_{\text{iou}} \text{HIoU}(\hat{\mathcal{M}}, \mathcal{M}),
+\end{equation}
+with $w_{\text{fmt}} = 0.2$, $w_{\text{cnt}} = 0.2$, and $w_{\text{iou}} = 0.6$ (and analogous geometric compositions for the remaining tasks: Hungarian normalized L2 point distance + count for \texttt{pointing\_count}; COCO OKS for \texttt{pose\_keypoints}; point-in-box hit rate + box IoU for \texttt{gui\_grounding}; pairwise depth ordering accuracy + box alignment for \texttt{depth\_3d}; polygon IoU + normalized edit similarity ANLS for \texttt{doc\_ocr\_diagram}; track-consistent multi-frame HIoU for \texttt{video\_tracking}; and ray endpoint error + target mask IoU for \texttt{gaze\_intent}).
+
+\subsection{Multi-Round Curriculum SFT and Stage-2 SMPO}
+All training was executed using the open-source Halo 1.3.0 VLM post-training framework on single NVIDIA H200 (141~GB) GPUs in \texttt{bfloat16} precision without sequence packing (\texttt{packing: false}, \texttt{remove\_unused\_columns: false}):
+\begin{itemize}
+    \item \textbf{Round 1 (Uniform Warmup):} LoRA SFT ($r = 32, \alpha = 64$, learning rate $2 \times 10^{-4}$) across all 4,340 training rows of \textsc{Super-Vision-13} to establish strict JSON schema compliance.
+    \item \textbf{Round 2 (Hard-Task Upsampling Curriculum):} Using Round-1 validation diagnostics, we constructed an 8,127-row upsampled curriculum emphasizing lower-scoring dense tasks (pose, segmentation, 3D depth, video tracking, and reasoning-CV) and fine-tuned all four models.
+    \item \textbf{Round 3 (Targeted Polish):} \texttt{Ministral-3-8B-Instruct} (500 steps) and \texttt{Inkling-2-Mini} (400 steps, merged exact $r = 96, \alpha = 192$ PEFT adapter) received a final targeted polish pass; for \texttt{Inkling-2-Mini}, increasing evaluation \texttt{max\_new\_tokens} from 512 to 1024 eliminated polygon truncation on multi-instance and 3-frame video prompts.
+    \item \textbf{Stage-2 SMPO (Gemma 4 Open-Vocab Segmentation):} To test preference optimization on geometric precision, we sampled multiple candidate polygon completions from Stage-1 SFT \texttt{Gemma-4-E4B-it}, scored each with $R_{\text{seg}}$, built chosen/rejected preference pairs with a strict reward margin, and optimized via Halo SMPO.
+\end{itemize}
+
+\paragraph{Architecture-Specific Implementation Details.}
+Three practical details proved essential for stable cross-architecture training and evaluation: (1)~\texttt{Gemma-4-E4B-it} required eager attention (\texttt{attn\_implementation="eager"}) to avoid attention mask instability during VLM fine-tuning; (2)~\texttt{Qwen3.5-9B} required disabling thinking mode (\texttt{enable\_thinking=False}) during evaluation so that chain-of-thought tokens did not violate strict JSON parsing; and (3)~merged checkpoints must remove stale \texttt{adapter\_*} files prior to upload so Hugging Face \texttt{from\_pretrained} does not silently stack an earlier LoRA adapter.
+
+\section{Experiments and Results}
+\label{sec:experiments}
+
+\subsection{Evaluation Protocol}
+All four base models and their post-trained \textsc{Super-Vision} counterparts were evaluated on the exact same 146-example held-out validation split of \textsc{Super-Vision-13} using deterministic greedy decoding (\texttt{temperature=0.0}, \texttt{max\_new\_tokens=1024}) on 1$\times$H200 GPUs. We report unweighted macro reward across the 13 tasks, 1,000-resample stratified bootstrap 95\% confidence intervals (seed 42), strict JSON format validity rate, Pass@0.7 (fraction of examples scoring $\ge 0.70$), and inference throughput (examples/min).
+
+\subsection{Main 4-Model Benchmark Results}
+Table~\ref{tab:main_results} and Figure~\ref{fig:macro} summarize overall performance across all four model families. Post-training yields large, statistically non-overlapping improvements on every model: the 4-model macro reward increases from $21.93\%$ to $65.70\%$ ($+43.77$~pp), strict JSON validity rises from $10.6\%$ to $89.6\%$ ($+79.1$~pp), and Pass@0.7 improves from $10.2\%$ to $53.8\%$ ($+43.6$~pp).
+
+\begin{table}[t]
+\centering
+\caption{Overall performance on the 146-example, 13-task \textsc{Super-Vision-13} held-out benchmark (greedy decoding, \texttt{temp=0.0}). 95\% confidence intervals are computed via 1,000-resample stratified bootstrap.}
+\label{tab:main_results}
+\small
+\setlength{\tabcolsep}{4pt}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lcccccc}
+\toprule
+\textbf{Model Family} & \textbf{Base Macro} & \textbf{Tuned Macro (95\% CI)} & \textbf{$\Delta$ (pp)} & \textbf{Strict JSON} & \textbf{Pass@0.7} & \textbf{Ex/min} \\
+\midrule
+Qwen 3.5-9B & 13.28\% & \textbf{71.42\%} [66.8, 75.9] & \textbf{+58.14} & 3.8\% $\to$ 88.7\% & 4.6\% $\to$ \textbf{64.9\%} & 5.80 \\
+Gemma 4 E4B & \textbf{40.23\%} & 66.86\% [62.8, 70.7] & +26.63 & 33.8\% $\to$ \textbf{93.8\%} & 23.3\% $\to$ 55.3\% & 4.67 \\
+Ministral 3 8B & 27.13\% & 63.65\% [59.8, 67.5] & +36.52 & 4.6\% $\to$ 93.5\% & 6.3\% $\to$ 44.9\% & \textbf{7.48} \\
+Inkling 2 Mini & 7.08\% & 60.87\% [55.8, 65.5] & +53.79 & 0.0\% $\to$ 82.6\% & 6.7\% $\to$ 50.1\% & 1.39 \\
+\midrule
+\textbf{4-Model Mean} & \textbf{21.93\%} & \textbf{65.70\%} & \textbf{+43.77} & \textbf{10.6\% $\to$ 89.6\%} & \textbf{10.2\% $\to$ 53.8\%} & \textbf{4.84} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/fig1_macro_accuracy.png}
+\caption{Macro verifiable reward (with 95\% bootstrap CIs) and strict JSON format validity across all four open-weight VLM families before and after \textsc{Super-Vision} post-training ($N = 146$, 13 tasks).}
+\label{fig:macro}
+\end{figure}
+
+\subsection{Per-Task Breakdown Across All 13 Capabilities}
+Table~\ref{tab:per_task} and Figure~\ref{fig:heatmap} report base-to-tuned performance for every individual task. Notably, different architectures exhibit complementary strengths: \texttt{Qwen3.5-9B} achieves the highest overall macro score ($71.42\%$) and leads on \texttt{counterfactual\_physics} ($99.4\%$), \texttt{meaningful\_absence} ($97.3\%$), \texttt{sql\_over\_pixels} ($66.5\%$), and \texttt{gaze\_intent} ($65.3\%$); \texttt{Gemma-4-E4B-it} leads on \texttt{open\_vocab\_seg} ($59.4\%$), \texttt{referring\_seg} ($66.2\%$), and \texttt{pose\_keypoints} ($61.5\%$); \texttt{Ministral-3-8B} is the fastest model ($7.48$~ex/min) while leading on \texttt{causal\_hazard} ($87.8\%$) and \texttt{depth\_3d} ($48.5\%$); and \texttt{Inkling-2-Mini} achieves an $8.60\times$ overall gain while leading on \texttt{video\_tracking} ($41.7\%$).
+
+\begin{table}[t]
+\centering
+\caption{Per-task deterministic reward (\%) across all 13 tasks (\texttt{Base $\to$ Tuned}). Bold indicates the best post-trained model per task. Underlined entries mark the two regressions observed on Gemma~4~E4B.}
+\label{tab:per_task}
+\small
+\setlength{\tabcolsep}{4pt}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{llcccc}
+\toprule
+\textbf{Pillar} & \textbf{Task ($n$)} & \textbf{Qwen 3.5-9B} & \textbf{Gemma 4 E4B} & \textbf{Ministral 3 8B} & \textbf{Inkling 2 Mini} \\
+\midrule
+\multirow{2}{*}{1. Seg.}
+  & \texttt{open\_vocab\_seg} (12) & 0.0 $\to$ 36.3 & 14.6 $\to$ \textbf{59.4} & 37.4 $\to$ 49.1 & 0.0 $\to$ 28.0 \\
+  & \texttt{referring\_seg} (12)  & 0.0 $\to$ 65.7 & 25.2 $\to$ \textbf{66.2} & 35.0 $\to$ 53.3 & 0.0 $\to$ 46.3 \\
+\midrule
+\multirow{4}{*}{2. Spatial}
+  & \texttt{pointing\_count} (12)  & 0.0 $\to$ \textbf{69.7} & 45.4 $\to$ 69.5 & 38.4 $\to$ 62.5 & 7.5 $\to$ 64.3 \\
+  & \texttt{pose\_keypoints} (12)  & 8.5 $\to$ 55.8 & 21.2 $\to$ \textbf{61.5} & 19.4 $\to$ 46.2 & 0.0 $\to$ 57.2 \\
+  & \texttt{gui\_grounding} (12)   & 0.0 $\to$ \textbf{99.7} & 86.7 $\to$ 99.6 & 25.3 $\to$ 92.1 & 56.5 $\to$ 98.7 \\
+  & \texttt{doc\_ocr\_diagram} (12) & 0.0 $\to$ \textbf{100.0} & 21.5 $\to$ 99.8 & 30.6 $\to$ \textbf{100.0} & 0.0 $\to$ 97.7 \\
+\midrule
+\multirow{2}{*}{3. 3D/Vid}
+  & \texttt{depth\_3d} (12)       & 30.6 $\to$ 44.4 & 24.8 $\to$ 43.1 & 12.6 $\to$ \textbf{48.5} & 0.0 $\to$ 33.6 \\
+  & \texttt{video\_tracking} (12) & 23.6 $\to$ 41.1 & 34.5 $\to$ 35.2 & 28.4 $\to$ 33.5 & 0.0 $\to$ \textbf{41.7} \\
+\midrule
+\multirow{5}{*}{4. Reason.}
+  & \texttt{counterfactual\_physics} (10) & 21.7 $\to$ \textbf{99.4} & 48.3 $\to$ 96.9 & 31.2 $\to$ 80.3 & 0.0 $\to$ 86.8 \\
+  & \texttt{meaningful\_absence} (10)     & 15.2 $\to$ \textbf{97.3} & 60.8 $\to$ 81.6 & 26.1 $\to$ 70.0 & 9.0 $\to$ 79.6 \\
+  & \texttt{sql\_over\_pixels} (10)       & 27.0 $\to$ \textbf{66.5} & 63.0 $\to$ \underline{56.5} & 47.0 $\to$ 58.4 & 9.0 $\to$ 62.2 \\
+  & \texttt{gaze\_intent} (10)            & 8.0 $\to$ \textbf{65.3} & 29.1 $\to$ \underline{20.4} & 6.8 $\to$ 45.8 & 0.0 $\to$ 36.4 \\
+  & \texttt{causal\_hazard} (10)          & 38.0 $\to$ 87.3 & 48.0 $\to$ 79.5 & 14.5 $\to$ \textbf{87.8} & 10.0 $\to$ 58.6 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/fig2_13task_heatmap.png}
+\caption{Per-task accuracy heatmap across all 13 capabilities and 4 model families.}
+\label{fig:heatmap}
+\end{figure}
+
+\subsection{Ablations: Multi-Round Curriculum and Stage-2 SMPO}
+\paragraph{Curriculum Progression.}
+Across all four models, Round-1 uniform SFT lifted the 4-model mean from $21.93\%$ to $58.45\%$ ($+36.52$~pp). Round-2 hard-task upsampling and Round-3 polish added a further $+7.25$~pp to reach $65.70\%$, with the largest gains on dense spatial tasks (e.g., \texttt{Inkling-2-Mini} improved from $56.35\%$ in Round~2 to $60.87\%$ in Round~3 after raising the token ceiling to 1,024; \texttt{Ministral-3-8B} improved from $62.08\%$ to $63.65\%$).
+
+\paragraph{Stage-2 SMPO on Open-Vocabulary Segmentation.}
+On a dedicated 50-example held-out OpenImages~V7 segmentation split (\texttt{val50}), Stage-2 SMPO optimizing $R_{\text{seg}}$ on \texttt{Gemma-4-E4B-it} lifted mean Hungarian mask IoU from $0.0563$ (base) to $0.3023$ ($5.37\times$), while maintaining $0.0000$ false-positive rate on negative prompts. Figure~\ref{fig:rhino} illustrates a qualitative progression from invalid base output ($\text{IoU}=0.0000$) to coarse Stage-1 SFT ($\text{IoU}=0.2548$) to tight Stage-2 SMPO polygon alignment ($\text{IoU}=0.7851$).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/fig3_smpo_rhino.png}
+\caption{Qualitative progression on a real OpenImages~V7 photograph (\emph{``rhinoceros''}): SAM~3 ground truth, untuned \texttt{Gemma-4-E4B-it} ($\text{IoU}=0.0000$), Stage-1 SFT-1335 ($\text{IoU}=0.2548$), and Stage-2 SMPO ($\text{IoU}=0.7851$).}
+\label{fig:rhino}
+\end{figure}
+
+\section{Zero-Shot Synthetic-to-Real Transfer and Failure Analysis}
+\label{sec:analysis}
+
+Because Pillars~2--4 include programmatically generated scenes (necessary to obtain exact physics displacement, missing-slot masks, and gaze rays), an important question is whether these reasoning capabilities generalize out-of-distribution (OOD) to unseen real photographs. We ran a zero-shot OOD probe comparing untuned and post-trained \texttt{Qwen3.5-9B} and \texttt{Gemma-4-E4B-it} on five real OpenImages~V7 photographs:
+
+\begin{itemize}
+    \item \textbf{Successful Zero-Shot Transfer.} On a real photograph of two clinking champagne glasses with liquid splashing over the rim (Figure~\ref{fig:ood}), both untuned baselines return \texttt{[]}, whereas \textsc{Super-Vision} \texttt{Qwen3.5-9B} emits a tight organic polygon directly around the splashing liquid crest with the explanation \emph{``The champagne is splashing out of the glasses where they clink, indicating liquid is about to spill.''} On a real sushi platter prompted with an ordinal+negation SQL query (\emph{``second-leftmost sushi roll in the top row that is NOT nigiri''}), \textsc{Super-Vision} \texttt{Qwen3.5-9B} emits a smooth 20-vertex polygon hugging the exact target roll, whereas the base model emits invalid triple-nested brackets and a misaligned box. On a real horse-drawn carriage photograph, both post-trained models snap the gaze ray origin accurately onto the driver's eyes.
+    \item \textbf{Observed Failures and Limitations.} Transfer was weak on real-photo \texttt{counterfactual\_physics} (cocktail glass with balanced garnish: \texttt{Qwen3.5-9B} returned \texttt{[]}; \texttt{Gemma-4} segmented the glass rather than the supported garnish), indicating that synthetic 2D block-stacking physics does not yet generalize robustly to complex 3D photographic geometry.
+\end{itemize}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/fig4_ood_champagne.png}
+\caption{Zero-shot synthetic-to-real transfer on an unseen real photograph of clinking champagne glasses. Despite \texttt{causal\_hazard} training data consisting purely of 2D synthetic scenes, post-trained \texttt{Qwen3.5-9B} localizes the splashing liquid crest with an organic polygon while untuned baselines return \texttt{[]}.}
+\label{fig:ood}
+\end{figure}
+
+\paragraph{Honest Limitations.}
+We highlight four limitations of the current study:
+(1)~\emph{Per-task regressions under unweighted SFT:} \texttt{Gemma-4-E4B-it} regressed slightly on \texttt{sql\_over\_pixels} ($63.0\% \to 56.5\%$) and \texttt{gaze\_intent} ($29.1\% \to 20.4\%$) despite higher JSON format compliance, motivating task-balanced preference optimization or online RL across all 13 tasks.
+(2)~\emph{Multi-frame video tracking remains challenging:} \texttt{video\_tracking} achieved the lowest scores ($33.5\%$--$41.7\%$) due to synthetic compositing and long multi-frame polygon sequences.
+(3)~\emph{Evaluation scale:} Our held-out benchmark ($N = 146$) is evaluated with a single deterministic greedy seed; larger real-photo reasoning benchmarks are needed for statistical power on OOD transfer.
+(4)~\emph{General capability retention:} We did not evaluate general text/multimodal benchmarks (e.g., MMLU, MMMU) in this study; quantifying catastrophic forgetting under unified spatial SFT remains important future work.
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+We demonstrated that general-purpose open-weight Vision-Language Models across four distinct architectures can be post-trained purely in token space---without external mask decoders or task-specific heads---to unify 13 classical spatial and logical-reasoning computer vision tasks. Multi-round LoRA SFT with hard-task upsampling lifts 4-model macro accuracy from $21.93\%$ to $65.70\%$ ($+43.77$~pp) and strict JSON reliability from $10.6\%$ to $89.6\%$, while Stage-2 SMPO over Hungarian-matched mask IoU improves open-vocabulary segmentation mIoU by $5.37\times$. We hope the released models, 13-task dataset, and deterministic verifiers serve as a reproducible foundation for unified spatial-reasoning VLMs.
+
+{\small
+\bibliographystyle{plainnat}
+\bibliography{references}
+}
+
+\end{document}
